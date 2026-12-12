@@ -596,7 +596,7 @@ class Bot:
 
     # Round-trip quota target: 20 required, farm only to 22 for a
     # small safety buffer, then stop fallback trading entirely.
-    QUOTA = 22
+    QUOTA = 21
 
     def _quota_progress(self):
         fresh_open = sum(1 for m in self.positions
