@@ -15,16 +15,18 @@ Strategy, in brief:
     available coins so the round-trip quota is actually reached.
     Field parsing is deliberately permissive (mapping-style marks,
     mint_address/price_sol_per_token-style names, nested pools).
-  * Position size is a few tenths of a SOL for tier 1 and only
-    0.02-0.08 SOL for fallback tiers (capital is 10 SOL, at most 5
-    positions), always <= 0.9% of the coin's known reserve.
-  * Exits: stop-loss, trailing stop after a good run, take-profit,
-    time stop, momentum reversal, and immediate exit when reserve
-    (liquidity) collapses.
+  * Anti-overtrading: at most one buy per batch with a minimum
+    spacing between buy batches, long per-coin re-entry cooldowns,
+    and long holds.  At 125 bps/side, churn is the main cost.
+  * Position size is up to 0.5 SOL for tier 1 and only
+    0.025-0.05 SOL for fallback tiers (capital is 10 SOL, at most 5
+    positions, 3 after the quota), always <= 0.9% of known reserve.
+  * Exits: wide stop-loss, trailing stop after a good run,
+    take-profit, long time stop, momentum reversal, and immediate
+    exit when reserve (liquidity) collapses.
   * At least 20 distinct coins must complete a >= 0.01 SOL round
-    trip: new coins are preferred until that quota is safely met,
-    entry filters relax if progress falls behind the horizon pace,
-    and everything is sold near the end of the horizon.
+    trip: fallback farming runs only until progress reaches 22
+    coins, then stops; everything is sold near the horizon end.
   * Drawdown guard: sizing shrinks as drawdown grows; beyond ~45%
     everything is sold and buying stops (hard limit is 50%).
   * Deterministic: the only randomness is a seeded tie-break jitter
@@ -241,6 +243,7 @@ class Bot:
         self.known_mints = set()        # every mint ever seen
         self.last_seen = {}             # mint -> last batch with data
         self.buys_placed = 0
+        self.last_buy_batch = -10 ** 9
         self.jitter = {}                # mint -> deterministic tie-break
         self.cooldown_until = {}
         self.roundtrip_coins = set()
@@ -470,9 +473,10 @@ class Bot:
             return
         if pos["cost"] >= 0.01 * SOL and pos["proceeds"] >= 0.01 * SOL:
             self.roundtrip_coins.add(mint)
-        # Brief cooldown after a losing exit; winners may re-enter.
-        if pos["proceeds"] < pos["cost"]:
-            self.cooldown_until[mint] = self.batch_idx + 15
+        # Long per-coin cooldown: re-trading the same coin over and
+        # over is how fees compound.  Losers wait even longer.
+        wait = 80 if pos["proceeds"] < pos["cost"] else 60
+        self.cooldown_until[mint] = self.batch_idx + wait
 
     def _on_account(self, account):
         if not isinstance(account, dict):
@@ -587,17 +591,26 @@ class Bot:
                 total += pos["cost"]
         return total
 
+    # Round-trip quota target: 20 required, farm only to 22 for a
+    # small safety buffer, then stop fallback trading entirely.
+    QUOTA = 22
+
+    def _quota_progress(self):
+        fresh_open = sum(1 for m in self.positions
+                         if m not in self.roundtrip_coins)
+        return len(self.roundtrip_coins) + fresh_open
+
     def _behind_pace(self):
-        done = len(self.roundtrip_coins) + len(self.positions)
-        if done >= 25:
+        done = self._quota_progress()
+        if done >= self.QUOTA:
             return False
         if self.horizon:
-            expected = 25.0 * self.batch_idx / self.horizon
+            expected = self.QUOTA * self.batch_idx / self.horizon
             return done < expected
         if self.batch_idx > 80:
-            return len(self.roundtrip_coins) < 15
+            return len(self.roundtrip_coins) < 12
         if self.batch_idx > 40:
-            return len(self.roundtrip_coins) < 8
+            return len(self.roundtrip_coins) < 6
         if self.batch_idx > 20:
             return len(self.roundtrip_coins) < 3
         return False
@@ -638,21 +651,28 @@ class Bot:
                 sell = True
             elif reserve_drop < -0.35 or (reserve and reserve < 1.5 * SOL):
                 sell = urgent = True          # liquidity drying up
-            elif ret <= -0.07:
-                sell = urgent = True          # stop-loss
-            elif ret >= 0.40:
+            elif ret <= (-0.06 if pos.get("tier", 1) >= 2 else -0.12):
+                sell = urgent = True          # stop-loss (wide for
+                                              # momentum trades: fees
+                                              # punish tight stops;
+                                              # tighter for quota trades)
+            elif pos.get("tier", 1) >= 2 and ret >= 0.04 and age >= 5:
+                sell = True                   # quota trade: lock a win
+                                              # that covers round-trip fees
+            elif ret >= 0.60:
                 sell = True                   # take profit
-            elif peak_ret >= 0.10 and ret <= peak_ret - 0.05:
+            elif peak_ret >= 0.15 and ret <= peak_ret - 0.08:
                 sell = True                   # trailing stop
-            elif r3 < -0.08 and age >= 3:
+            elif r3 < -0.15 and age >= 8:
                 sell = urgent = True          # momentum reversal
             elif not entry and age >= 15:
                 sell = True                   # blind entry: cycle out
-            elif pos.get("tier", 1) >= 3 and age >= 18 and ret < 0.02:
+            elif pos.get("tier", 1) >= 3 and age >= 25 and ret < 0.02:
                 sell = True                   # quota trade: recycle
-            elif age >= 30 and ret < 0.03:
-                sell = True                   # time stop
-            elif age >= 60 and not (ret > 0.15 and r3 > 0):
+            elif age >= 80 and ret < 0.03:
+                sell = True                   # time stop (long hold so
+                                              # trends can cover fees)
+            elif age >= 140 and not (ret > 0.15 and r3 > 0):
                 sell = True                   # recycle capital / quota
             if not sell:
                 continue
@@ -687,20 +707,31 @@ class Bot:
             return []
         pending_buys = {p["mint"] for p in self.pending
                         if p["side"] == "buy"}
+        behind = self._behind_pace()
+        quota_met = self._quota_progress() >= self.QUOTA
+        # Trade-frequency budget: at most one buy per batch, and a
+        # minimum spacing between buy batches (2 while farming the
+        # quota, 8 afterwards).  Overtrading is what let fees eat
+        # the account: hundreds of round trips at 250 bps round-trip
+        # cost need a large edge just to break even.
+        spacing = 8 if quota_met else 2
+        if self.batch_idx - self.last_buy_batch < spacing:
+            return []
+        # After the quota, run at most 3 concurrent positions.
+        position_cap = min(self.max_positions, 3) if quota_met \
+            else self.max_positions
         # Provisional positions already count pending buys.
-        slots = self.max_positions - len(self.positions) \
+        slots = position_cap - len(self.positions) \
             - len(pending_buys - set(self.positions))
         if slots <= 0:
             return []
-        behind = self._behind_pace()
-        quota_met = len(self.roundtrip_coins) >= 25
         # Fallback tiers unlock early if nothing has traded yet, and
         # whenever round-trip progress is behind pace.  This is the
         # guard against a silent zero-order run on an unfamiliar
         # event stream (small real reserves, tiny per-slot moves,
-        # sparse marks).
-        # Fallback tiers exist to reach the quota; once it is met,
-        # only momentum (tier 1) entries trade, to protect PnL.
+        # sparse marks).  They exist only to reach the quota; once
+        # progress (completed + open fresh coins) hits the target,
+        # fallback trading stops entirely.
         tier2_open = not quota_met and (behind or self.batch_idx >= 25
                                         or (self.buys_placed == 0
                                             and self.batch_idx >= 12))
@@ -709,7 +740,7 @@ class Bot:
                                         or frac > 0.30
                                         or (self.buys_placed == 0
                                             and self.batch_idx >= 20))
-        max_buys = slots if (behind or tier2_open) else min(slots, 3)
+        max_buys = 1
 
         candidates = []  # (tier, score, mint, reserve_sol or None)
         for mint in sorted(self.known_mints | set(self.price_hist)):
@@ -747,11 +778,13 @@ class Bot:
 
             tier = None
             if info is not None and reserve_sol is not None \
-                    and reserve_sol >= 2.5 and r_short >= 0.01 \
-                    and r_med >= 0.02 and r_short <= 0.50 \
-                    and off_peak >= -0.12 and vol <= 0.40 \
-                    and pressure >= -0.2:
-                tier = 1                      # momentum entry
+                    and reserve_sol >= 5 and r_short >= 0.025 \
+                    and r_med >= 0.05 and r_short <= 0.35 \
+                    and off_peak >= -0.06 and vol <= 0.25 \
+                    and pressure > 0 and score >= 0.08:
+                tier = 1                      # quality momentum entry:
+                                              # strong trend, near its
+                                              # high, real buy pressure
             elif tier2_open and (reserve_sol is None
                                  or reserve_sol >= 2.2) \
                     and r_short >= -0.01 and off_peak >= -0.20 \
@@ -771,13 +804,13 @@ class Bot:
             if len(orders) >= max_buys:
                 break
             if tier == 1:
-                base = 0.15 if behind else 0.30
-                if score > 0.25:
-                    base = 0.45
+                # Fewer, bigger quality trades so winners can cover
+                # the 250 bps round-trip fee load.
+                base = 0.50
             elif tier == 2:
-                base = 0.08
+                base = 0.05
             else:
-                base = 0.03
+                base = 0.025
             if drawdown > 0.20:
                 base *= 0.5
             if reserve_sol is not None:
@@ -804,6 +837,7 @@ class Bot:
             })
             cash_sol -= size_sol
             self.buys_placed += 1
+            self.last_buy_batch = self.batch_idx
             self.pending.append({"mint": mint, "side": "buy",
                                  "client_id": client_id,
                                  "batch": self.batch_idx})
