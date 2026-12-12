@@ -7,12 +7,17 @@ then per-slot `batch` messages (events/marks/fills/account), finally
 {"type": "reply", "seq": <seq>, "orders": [...]}.
 
 Strategy, in brief:
-  * Fees (~125 bps/side + fixed) kill small high-frequency trades, so
-    entries require real buy-side momentum: positive short/medium
-    price returns, buy-pressure from events, and enough SOL reserve
-    that the 1%-of-reserve buy cap still allows a meaningful size.
-  * Position size is a few tenths of a SOL (capital is 10 SOL, at
-    most 5 positions), always <= 0.9% of the coin's reserve.
+  * Tiered entries.  Tier 1 requires real buy-side momentum
+    (positive short/medium returns, buy-pressure, enough reserve).
+    If that produces no trades -- e.g. real reserves are small, price
+    moves per slot are tiny, or fields arrive in an unexpected shape
+    -- tier 2/3 fall back to small qualifying trades on the best
+    available coins so the round-trip quota is actually reached.
+    Field parsing is deliberately permissive (mapping-style marks,
+    mint_address/price_sol_per_token-style names, nested pools).
+  * Position size is a few tenths of a SOL for tier 1 and only
+    0.02-0.08 SOL for fallback tiers (capital is 10 SOL, at most 5
+    positions), always <= 0.9% of the coin's known reserve.
   * Exits: stop-loss, trailing stop after a good run, take-profit,
     time stop, momentum reversal, and immediate exit when reserve
     (liquidity) collapses.
@@ -69,39 +74,110 @@ def _get(d, keys):
 def _mint_of(d):
     if not isinstance(d, dict):
         return None
-    for k in ("mint", "id", "coin", "token", "symbol", "address"):
+    for k in ("mint", "mint_address", "token_mint", "coin_mint",
+              "mint_id", "token_address", "coin_id", "token_id",
+              "coin", "token", "symbol", "ticker", "address", "id"):
         v = d.get(k)
         if isinstance(v, str) and v:
+            return v
+    for k, v in d.items():
+        if "mint" in k.lower() and isinstance(v, str) and v:
             return v
     return None
 
 
 def _reserve_lamports(d):
-    """Extract SOL-side reserve from a dict, normalised to lamports."""
+    """Extract SOL-side reserve from a dict, normalised to lamports.
+
+    Prefers real reserve over virtual/liquidity figures.
+    """
     if not isinstance(d, dict):
         return None
+    best = None  # (priority, lamports)
     for k, v in d.items():
         lk = k.lower()
-        if "reserve" not in lk and "liquidity" not in lk:
-            continue
-        if "token" in lk:  # token-side reserve, not SOL side
+        if "token" in lk and "sol" not in lk:
+            continue  # token-side reserve, not SOL side
+        if "reserve" in lk:
+            prio = 0 if "real" in lk else 2 if "virtual" in lk else 1
+        elif "liquidity" in lk or "pool_sol" in lk or "sol_pool" in lk \
+                or "sol_in_pool" in lk or "virtual_sol" in lk:
+            prio = 3
+        else:
             continue
         val = _num(v)
         if val is None or val <= 0:
             continue
         if "lamport" in lk:
-            return val
-        if "sol" in lk:
-            return val * SOL
-        # Ambiguous unit: magnitude decides (reserves are >= ~1 SOL
-        # in SOL units, or >= 1e9 in lamports).
-        return val if val >= 1e7 else val * SOL
-    return None
+            lamports = val
+        elif "sol" in lk:
+            lamports = val * SOL
+        else:
+            # Ambiguous unit: magnitude decides.
+            lamports = val if val >= 1e7 else val * SOL
+        if best is None or prio < best[0]:
+            best = (prio, lamports)
+    return best[1] if best else None
 
 
 def _price(d):
-    return _get(d, ("price", "mark_price", "last_price", "mid_price",
-                    "price_lamports", "price_sol", "mark", "value"))
+    if not isinstance(d, dict):
+        return None
+    val = _get(d, ("price", "mark_price", "last_price", "mid_price",
+                   "price_lamports", "price_sol", "mark"))
+    if val is not None and val > 0:
+        return val
+    for k, v in d.items():
+        lk = k.lower()
+        if "pct" in lk or "percent" in lk or "change" in lk \
+                or "entry" in lk or "avg" in lk:
+            continue
+        if "price" in lk or "sol_per_token" in lk or lk in ("mid", "last"):
+            val = _num(v)
+            if val is not None and val > 0:
+                return val
+    return None
+
+
+def _side_of(d):
+    if not isinstance(d, dict):
+        return ""
+    for k in ("is_buy", "buy"):
+        if isinstance(d.get(k), bool):
+            return "buy" if d[k] else "sell"
+    if isinstance(d.get("is_sell"), bool):
+        return "sell" if d["is_sell"] else "buy"
+    for k in ("side", "type", "kind", "action", "direction",
+              "trade_type", "event_type"):
+        v = d.get(k)
+        if isinstance(v, str):
+            lv = v.lower()
+            if "buy" in lv:
+                return "buy"
+            if "sell" in lv:
+                return "sell"
+    return ""
+
+
+def _amount_sol(d):
+    """Trade size in SOL from assorted field names, or 0."""
+    if not isinstance(d, dict):
+        return 0.0
+    for k, v in d.items():
+        lk = k.lower()
+        val = _num(v)
+        if val is None or val <= 0:
+            continue
+        if "lamport" in lk and ("quote" in lk or "amount" in lk
+                                or "sol" in lk):
+            return val / SOL
+        if "sol" in lk and ("amount" in lk or "quote" in lk
+                            or "volume" in lk or "value" in lk):
+            return val / SOL if val >= 1e7 else val
+    val = _get(d, ("amount", "quote", "volume"))
+    if val:
+        return val / SOL if val >= 1e7 else val
+    return 0.0
 
 
 def _walk(obj):
@@ -137,6 +213,9 @@ class Bot:
         self.last_price = {}
         self.reserve = {}               # mint -> lamports (float)
         self.pressure = {}              # mint -> buy-pressure EMA (SOL)
+        self.known_mints = set()        # every mint ever seen
+        self.last_seen = {}             # mint -> last batch with data
+        self.buys_placed = 0
         self.jitter = {}                # mint -> deterministic tie-break
         self.cooldown_until = {}
         self.roundtrip_coins = set()
@@ -198,39 +277,85 @@ class Bot:
 
     # ---------------- market data ----------------
 
+    # Keys that are field names, never mint ids in a mapping.
+    _FIELD_KEYS = {
+        "type", "seq", "slot", "events", "marks", "fills", "account",
+        "price", "reserve", "side", "amount", "mint", "symbol", "name",
+        "capital", "caps", "fees", "seed", "universe", "coins",
+        "positions", "cash", "balance", "status", "client_id",
+        "timestamp", "time", "block", "height", "equity", "pnl",
+        "trades", "prices", "updates", "tokens", "mints",
+    }
+
     def _ingest_market(self, obj, record_history=True):
         """Update reserve/pressure/last price from events/marks/universe.
 
+        Handles list-of-dicts, mapping mint -> info/price, [mint, price]
+        pairs, bare mint strings, and nested pool/reserve dicts.
         Returns {mint: latest price seen in this call}.
         """
+        records = []
+
+        def is_mapping_entry(key, value):
+            if not isinstance(key, str) or not key:
+                return False
+            if key.lower() in self._FIELD_KEYS:
+                return False
+            if isinstance(value, (int, float)) \
+                    and not isinstance(value, bool):
+                # Bare price mapping: mint keys are ids/symbols, not
+                # snake_case field names like max_positions.
+                return "_" not in key and len(key) >= 3
+            if isinstance(value, dict):
+                return any("price" in k.lower() or "reserve" in k.lower()
+                           or "liquidity" in k.lower()
+                           or "pool" in k.lower() for k in value)
+            return False
+
+        def collect(node):
+            if isinstance(node, str):
+                records.append((node, {}))
+            elif isinstance(node, (list, tuple)):
+                if len(node) >= 2 and isinstance(node[0], str) \
+                        and isinstance(node[1], (int, float)):
+                    records.append((node[0], {"price": node[1]}))
+                else:
+                    for value in node:
+                        collect(value)
+            elif isinstance(node, dict):
+                mint = _mint_of(node)
+                if mint is not None:
+                    records.append((mint, node))
+                for key, value in node.items():
+                    if mint is None and is_mapping_entry(key, value):
+                        records.append(
+                            (key, value if isinstance(value, dict)
+                             else {"price": value}))
+                    elif isinstance(value, (dict, list)):
+                        collect(value)
+
+        collect(obj)
         latest = {}
-        for d in _walk(obj):
-            mint = _mint_of(d)
-            if mint is None:
-                continue
+        for mint, d in records:
+            self.known_mints.add(mint)
+            self.last_seen[mint] = self.batch_idx
             if mint not in self.jitter:
                 self.jitter[mint] = self.rng.random() * 1e-4
-            res = _reserve_lamports(d)
-            if res:
-                self.reserve[mint] = res
-            price = _price(d)
-            if price and price > 0:
-                latest[mint] = price
-            # Buy/sell pressure from trade-like events.
-            side = str(d.get("side") or d.get("type") or
-                       d.get("kind") or "").lower()
-            if "buy" in side or "sell" in side:
-                amt = _get(d, ("quote_lamports", "amount_lamports",
-                               "sol_lamports"))
-                if amt is not None:
-                    amt_sol = amt / SOL
-                else:
-                    amt_sol = _get(d, ("amount_sol", "sol", "quote_sol",
-                                       "volume_sol", "amount")) or 0.0
-                    if amt_sol >= 1e7:      # was lamports after all
-                        amt_sol /= SOL
-                amt_sol = min(amt_sol, 5.0)
-                sign = 1.0 if "buy" in side else -1.0
+            # Price/reserve may sit in a nested pool dict.
+            for sub in _walk(d):
+                sub_mint = _mint_of(sub)
+                if sub_mint is not None and sub_mint != mint:
+                    continue
+                res = _reserve_lamports(sub)
+                if res:
+                    self.reserve[mint] = res
+                price = _price(sub)
+                if price and price > 0:
+                    latest[mint] = price
+            side = _side_of(d)
+            if side:
+                amt_sol = min(_amount_sol(d), 5.0)
+                sign = 1.0 if side == "buy" else -1.0
                 self.pressure[mint] = \
                     self.pressure.get(mint, 0.0) + sign * amt_sol
         if record_history:
@@ -250,7 +375,7 @@ class Bot:
             mint = _mint_of(d)
             if mint is None:
                 continue
-            side = str(d.get("side") or d.get("type") or "").lower()
+            side = _side_of(d)
             status = str(d.get("status") or "filled").lower()
             client_id = d.get("client_id")
             # Drop the matching pending order either way.
@@ -264,12 +389,16 @@ class Bot:
                     self.positions[mint]["exiting"] = False
                 continue
             tokens = _get(d, ("token_amount", "tokens", "amount_tokens",
-                              "filled_token_amount"))
+                              "filled_token_amount", "tokens_received",
+                              "amount_out", "token_quantity", "quantity"))
             quote = _get(d, ("quote_lamports", "sol_lamports",
-                             "filled_quote_lamports"))
+                             "filled_quote_lamports", "proceeds_lamports",
+                             "amount_in_lamports"))
             if quote is None:
-                q_sol = _get(d, ("quote_sol", "sol", "amount_sol"))
-                quote = q_sol * SOL if q_sol is not None else None
+                q_sol = _get(d, ("quote_sol", "sol", "amount_sol",
+                                 "sol_amount", "quote_amount"))
+                if q_sol is not None:
+                    quote = q_sol if q_sol >= 1e7 else q_sol * SOL
             price = _price(d)
             if "buy" in side:
                 pos = self.positions.setdefault(mint, self._new_pos(mint))
@@ -356,7 +485,8 @@ class Bot:
             if mint is None:
                 continue
             tokens = _get(d, ("token_amount", "tokens", "amount",
-                              "balance", "quantity"))
+                              "balance", "quantity", "token_quantity",
+                              "token_balance"))
             if tokens is None or tokens <= 0:
                 continue
             seen.add(mint)
@@ -396,7 +526,7 @@ class Bot:
 
     def _returns(self, mint):
         hist = self.price_hist.get(mint)
-        if not hist or len(hist) < 3:
+        if not hist or len(hist) < 2:
             return None
         h = list(hist)
         price = h[-1]
@@ -413,6 +543,7 @@ class Bot:
         peak10 = max(h[-10:])
         return {
             "price": price,
+            "r1": ret(1),
             "r3": ret(3),
             "r9": ret(9),
             "r24": ret(24),
@@ -438,10 +569,12 @@ class Bot:
         if self.horizon:
             expected = 25.0 * self.batch_idx / self.horizon
             return done < expected
-        if self.batch_idx > 300:
-            return len(self.roundtrip_coins) < 20
-        if self.batch_idx > 150:
-            return len(self.roundtrip_coins) < 10
+        if self.batch_idx > 80:
+            return len(self.roundtrip_coins) < 15
+        if self.batch_idx > 40:
+            return len(self.roundtrip_coins) < 8
+        if self.batch_idx > 20:
+            return len(self.roundtrip_coins) < 3
         return False
 
     def _exit_orders(self, endgame):
@@ -467,13 +600,16 @@ class Bot:
             reserve_drop = (reserve / reserve_entry - 1.0
                             if reserve and reserve_entry else 0.0)
             info = self._returns(mint)
-            r3 = info["r3"] if info and info["r3"] is not None else 0.0
+            r3 = 0.0
+            if info:
+                r3 = info["r3"] if info["r3"] is not None else \
+                    (info["r1"] or 0.0)
 
             sell = False
             urgent = False
             if endgame or self.halted:
                 sell = True
-            elif reserve_drop < -0.35 or (reserve and reserve < 3 * SOL):
+            elif reserve_drop < -0.35 or (reserve and reserve < 1.5 * SOL):
                 sell = urgent = True          # liquidity drying up
             elif ret <= -0.07:
                 sell = urgent = True          # stop-loss
@@ -483,9 +619,13 @@ class Bot:
                 sell = True                   # trailing stop
             elif r3 < -0.08 and age >= 3:
                 sell = urgent = True          # momentum reversal
-            elif age >= 45 and ret < 0.03:
+            elif not entry and age >= 15:
+                sell = True                   # blind entry: cycle out
+            elif pos.get("tier", 1) >= 3 and age >= 18 and ret < 0.02:
+                sell = True                   # quota trade: recycle
+            elif age >= 30 and ret < 0.03:
                 sell = True                   # time stop
-            elif age >= 80 and not (ret > 0.15 and r3 > 0):
+            elif age >= 60 and not (ret > 0.15 and r3 > 0):
                 sell = True                   # recycle capital / quota
             if not sell:
                 continue
@@ -527,65 +667,101 @@ class Bot:
             return []
         behind = self._behind_pace()
         quota_met = len(self.roundtrip_coins) >= 25
-        max_buys = slots if behind else min(slots, 3)
+        # Fallback tiers unlock early if nothing has traded yet, and
+        # whenever round-trip progress is behind pace.  This is the
+        # guard against a silent zero-order run on an unfamiliar
+        # event stream (small real reserves, tiny per-slot moves,
+        # sparse marks).
+        # Fallback tiers exist to reach the quota; once it is met,
+        # only momentum (tier 1) entries trade, to protect PnL.
+        tier2_open = not quota_met and (behind or self.batch_idx >= 25
+                                        or (self.buys_placed == 0
+                                            and self.batch_idx >= 12))
+        frac = self.batch_idx / self.horizon if self.horizon else 0.0
+        tier3_open = not quota_met and (behind and self.batch_idx >= 40
+                                        or frac > 0.30
+                                        or (self.buys_placed == 0
+                                            and self.batch_idx >= 20))
+        max_buys = slots if (behind or tier2_open) else min(slots, 3)
 
-        candidates = []
-        for mint in sorted(self.price_hist):
+        candidates = []  # (tier, score, mint, reserve_sol or None)
+        for mint in sorted(self.known_mints | set(self.price_hist)):
             if mint in self.positions or mint in pending_buys:
                 continue
             if self.batch_idx < self.cooldown_until.get(mint, -1):
                 continue
             reserve = self.reserve.get(mint)
-            if not reserve:
-                continue
-            reserve_sol = reserve / SOL
+            reserve_sol = reserve / SOL if reserve else None
             info = self._returns(mint)
-            if info is None or info["r3"] is None:
-                continue
-            r3 = info["r3"]
-            r9 = info["r9"] if info["r9"] is not None else r3
-            r24 = info["r24"] if info["r24"] is not None else r9
-            pressure = self.pressure.get(mint, 0.0)
-
-            if behind:
-                if reserve_sol < 5.5 or r3 <= 0 or r9 < -0.01:
-                    continue
+            if info is not None:
+                r_short = info["r3"] if info["r3"] is not None \
+                    else (info["r1"] or 0.0)
+                r_med = info["r9"] if info["r9"] is not None else r_short
+                r_long = info["r24"] if info["r24"] is not None else r_med
+                off_peak = info["off_peak"]
+                vol = info["vol"]
             else:
-                if reserve_sol < 8 or r3 < 0.01 or r9 < 0.02:
-                    continue
-                if pressure < -0.5:
-                    continue
-            if r3 > 0.35 or r24 > 0.80:      # parabolic: exhaustion
-                continue
-            if info["off_peak"] < -0.08:      # already dumping
-                continue
-            if info["vol"] > 0.30:           # too erratic
-                continue
-            score = (2.0 * r3 + r9 + 0.5 * r24
+                r_short = r_med = r_long = 0.0
+                off_peak = 0.0
+                vol = 0.0
+            pressure = self.pressure.get(mint, 0.0)
+            score = (2.0 * r_short + r_med + 0.5 * r_long
                      + 0.02 * max(-5.0, min(5.0, pressure))
-                     - 0.5 * info["vol"]
+                     - 0.5 * vol
                      + self.jitter.get(mint, 0.0))
+            if reserve_sol:
+                score += min(reserve_sol, 50.0) * 0.0005
+            if self.last_seen.get(mint, -99) >= self.batch_idx - 2:
+                score += 0.01                 # recently active
             if not quota_met and mint not in self.roundtrip_coins:
                 score += 0.05                 # prefer fresh coins
-            candidates.append((score, mint, reserve_sol))
 
-        candidates.sort(key=lambda x: (-x[0], x[1]))
+            tier = None
+            if info is not None and reserve_sol is not None \
+                    and reserve_sol >= 2.5 and r_short >= 0.01 \
+                    and r_med >= 0.02 and r_short <= 0.50 \
+                    and off_peak >= -0.12 and vol <= 0.40 \
+                    and pressure >= -0.2:
+                tier = 1                      # momentum entry
+            elif tier2_open and (reserve_sol is None
+                                 or reserve_sol >= 2.2) \
+                    and r_short >= -0.01 and off_peak >= -0.20 \
+                    and vol <= 0.60 and r_short <= 0.80:
+                tier = 2                      # mild / unknown setup
+            elif tier3_open and (reserve_sol is None
+                                 or reserve_sol >= 2.2) \
+                    and r_short >= -0.05:
+                tier = 3                      # quota-farming entry
+            if tier is not None:
+                candidates.append((tier, score, mint, reserve_sol))
+
+        candidates.sort(key=lambda x: (x[0], -x[1], x[2]))
         orders = []
         cash_sol = self.cash / SOL
-        for score, mint, reserve_sol in candidates:
+        for tier, score, mint, reserve_sol in candidates:
             if len(orders) >= max_buys:
                 break
-            base = 0.12 if behind else 0.30
-            if score > 0.25:
-                base = 0.45
+            if tier == 1:
+                base = 0.15 if behind else 0.30
+                if score > 0.25:
+                    base = 0.45
+            elif tier == 2:
+                base = 0.08
+            else:
+                base = 0.03
             if drawdown > 0.20:
                 base *= 0.5
-            cap_sol = reserve_sol * (self.buy_cap_bps / 10000.0) * 0.9
+            if reserve_sol is not None:
+                cap_sol = reserve_sol * (self.buy_cap_bps / 10000.0) * 0.9
+            else:
+                # Reserve unknown: keep the trade tiny so the 1% cap
+                # is respected unless the pool is under ~2 SOL.
+                cap_sol = 0.02
             size_sol = min(base, cap_sol, cash_sol * 0.25,
                            self.capital / SOL * 0.05)
-            if size_sol < 0.03:
+            if size_sol < 0.02:
                 continue
-            if cash_sol - size_sol < 0.20:    # keep a fee buffer
+            if cash_sol - size_sol < 0.10:    # keep a fee buffer
                 continue
             quote = int(size_sol * SOL)
             self.order_counter += 1
@@ -598,6 +774,7 @@ class Bot:
                 "max_slippage_bps": 300,
             })
             cash_sol -= size_sol
+            self.buys_placed += 1
             self.pending.append({"mint": mint, "side": "buy",
                                  "client_id": client_id,
                                  "batch": self.batch_idx})
@@ -605,6 +782,7 @@ class Bot:
             # even before the fill/account update arrives.
             pos = self._new_pos(mint)
             pos["cost"] = float(quote)
+            pos["tier"] = tier
             self.positions[mint] = pos
         return orders
 
@@ -617,13 +795,11 @@ class Bot:
             self.pressure[mint] *= 0.7
             if abs(self.pressure[mint]) < 1e-9:
                 del self.pressure[mint]
-        if "events" in msg or "marks" in msg:
-            self._ingest_market(msg.get("events") or [])
-            self._ingest_market(msg.get("marks") or [])
-        else:
-            rest = {k: v for k, v in msg.items()
-                    if k not in ("account", "fills", "type", "seq", "slot")}
-            self._ingest_market(rest)
+        # Ingest everything except account/fills: events, marks, and
+        # any universe/trades/prices updates under other key names.
+        rest = {k: v for k, v in msg.items()
+                if k not in ("account", "fills", "type", "seq", "slot")}
+        self._ingest_market(rest)
         if msg.get("fills"):
             self._on_fills(msg["fills"])
         if msg.get("account") is not None:
