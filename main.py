@@ -4,7 +4,7 @@
 Protocol: harness sends `hello` (seed/universe/capital/caps/fees),
 then per-slot `batch` messages (events/marks/fills/account), finally
 `done`.  Each batch is answered with one line
-{"type": "orders", "seq": <seq>, "orders": [...]}.
+{"type": "reply", "seq": <seq>, "orders": [...]}.
 
 Strategy, in brief:
   * Fees (~125 bps/side + fixed) kill small high-frequency trades, so
@@ -651,7 +651,7 @@ class Bot:
         orders = self._exit_orders(endgame)
         orders += self._entry_orders(endgame, drawdown)
         seq = msg.get("seq", msg.get("slot", self.batch_idx))
-        return {"type": "orders", "seq": seq, "orders": orders}
+        return {"type": "reply", "seq": seq, "orders": orders}
 
 
 def main():
@@ -683,7 +683,7 @@ def main():
             if mtype == "batch" or "seq" in msg:
                 seq = msg.get("seq", msg.get("slot", bot.batch_idx))
                 out.write(json.dumps(
-                    {"type": "orders", "seq": seq, "orders": []}) + "\n")
+                    {"type": "reply", "seq": seq, "orders": []}) + "\n")
                 out.flush()
 
 
