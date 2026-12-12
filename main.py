@@ -754,7 +754,7 @@ class Bot:
             1 for m in self.known_mints
             if _valid_mint(m) and m not in self.bought_coins)
         quota_remaining = max(0, self.QUOTA - self._quota_progress())
-        repeat_allowed = fresh_available <= quota_remaining + 2
+        repeat_allowed = False
 
         candidates = []  # (tier, score, mint, reserve_sol or None)
         for mint in sorted(self.known_mints | set(self.price_hist)):
