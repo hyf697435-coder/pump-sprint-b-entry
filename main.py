@@ -16,11 +16,12 @@ Strategy, in brief:
     Field parsing is deliberately permissive (mapping-style marks,
     mint_address/price_sol_per_token-style names, nested pools).
   * Anti-overtrading: at most one buy per batch with a minimum
-    spacing between buy batches, long per-coin re-entry cooldowns,
-    and long holds.  At 125 bps/side, churn is the main cost.
-  * Position size is up to 0.5 SOL for tier 1 and only
-    0.025-0.05 SOL for fallback tiers (capital is 10 SOL, at most 5
-    positions, 3 after the quota), always <= 0.9% of known reserve.
+    spacing between buy batches, one buy per coin ever, and long
+    holds.  At 125 bps/side, churn is the main cost; after the
+    quota the default state is cash.
+  * Position size is up to 0.3 SOL for tier 1 and only 0.02 SOL
+    for fallback tiers (capital is 10 SOL, at most 5 positions,
+    2 after the quota), always <= 0.9% of known reserve.
   * Exits: wide stop-loss, trailing stop after a good run,
     take-profit, long time stop, momentum reversal, and immediate
     exit when reserve (liquidity) collapses.
@@ -243,6 +244,8 @@ class Bot:
         self.known_mints = set()        # every mint ever seen
         self.last_seen = {}             # mint -> last batch with data
         self.buys_placed = 0
+        self.buys_after_quota = 0
+        self.bought_coins = set()       # never re-enter the same coin
         self.last_buy_batch = -10 ** 9
         self.jitter = {}                # mint -> deterministic tie-break
         self.cooldown_until = {}
@@ -656,20 +659,20 @@ class Bot:
                                               # momentum trades: fees
                                               # punish tight stops;
                                               # tighter for quota trades)
-            elif pos.get("tier", 1) >= 2 and ret >= 0.04 and age >= 5:
+            elif pos.get("tier", 1) >= 2 and ret >= 0.03 and age >= 3:
                 sell = True                   # quota trade: lock a win
                                               # that covers round-trip fees
-            elif ret >= 0.60:
+            elif ret >= 0.40:
                 sell = True                   # take profit
-            elif peak_ret >= 0.15 and ret <= peak_ret - 0.08:
-                sell = True                   # trailing stop
+            elif peak_ret >= 0.10 and ret <= peak_ret - 0.05:
+                sell = True                   # trailing stop: lock wins
             elif r3 < -0.15 and age >= 8:
                 sell = urgent = True          # momentum reversal
             elif not entry and age >= 15:
                 sell = True                   # blind entry: cycle out
-            elif pos.get("tier", 1) >= 3 and age >= 25 and ret < 0.02:
+            elif pos.get("tier", 1) >= 2 and age >= 20 and ret < 0.02:
                 sell = True                   # quota trade: recycle
-            elif age >= 80 and ret < 0.03:
+            elif age >= 60 and ret < 0.03:
                 sell = True                   # time stop (long hold so
                                               # trends can cover fees)
             elif age >= 140 and not (ret > 0.15 and r3 > 0):
@@ -714,11 +717,14 @@ class Bot:
         # quota, 8 afterwards).  Overtrading is what let fees eat
         # the account: hundreds of round trips at 250 bps round-trip
         # cost need a large edge just to break even.
-        spacing = 8 if quota_met else 2
+        spacing = 20 if quota_met else 2
         if self.batch_idx - self.last_buy_batch < spacing:
             return []
-        # After the quota, run at most 3 concurrent positions.
-        position_cap = min(self.max_positions, 3) if quota_met \
+        if quota_met and self.buys_after_quota >= 12:
+            return []                     # hard post-quota trade budget
+        # After the quota, run at most 2 concurrent positions and
+        # otherwise sit in cash.
+        position_cap = min(self.max_positions, 2) if quota_met \
             else self.max_positions
         # Provisional positions already count pending buys.
         slots = position_cap - len(self.positions) \
@@ -742,9 +748,19 @@ class Bot:
                                             and self.batch_idx >= 20))
         max_buys = 1
 
+        # One buy per coin, ever -- unless the universe is so small
+        # that repeats are needed just to reach the quota.
+        fresh_available = sum(
+            1 for m in self.known_mints
+            if _valid_mint(m) and m not in self.bought_coins)
+        quota_remaining = max(0, self.QUOTA - self._quota_progress())
+        repeat_allowed = fresh_available <= quota_remaining + 2
+
         candidates = []  # (tier, score, mint, reserve_sol or None)
         for mint in sorted(self.known_mints | set(self.price_hist)):
             if not _valid_mint(mint):
+                continue
+            if mint in self.bought_coins and not repeat_allowed:
                 continue
             if mint in self.positions or mint in pending_buys:
                 continue
@@ -777,14 +793,20 @@ class Bot:
                 score += 0.05                 # prefer fresh coins
 
             tier = None
+            breakout = r_short >= 0.04 and off_peak >= -0.04
+            pullback = -0.03 <= r_short <= 0.01 and off_peak <= -0.03
             if info is not None and reserve_sol is not None \
-                    and reserve_sol >= 5 and r_short >= 0.025 \
-                    and r_med >= 0.05 and r_short <= 0.35 \
-                    and off_peak >= -0.06 and vol <= 0.25 \
-                    and pressure > 0 and score >= 0.08:
-                tier = 1                      # quality momentum entry:
-                                              # strong trend, near its
-                                              # high, real buy pressure
+                    and reserve_sol >= 8 and r_med >= 0.08 \
+                    and r_long >= 0.10 and r_short <= 0.35 \
+                    and off_peak >= -0.12 and vol <= 0.20 \
+                    and pressure > 0 and score >= 0.12 \
+                    and (breakout or pullback):
+                tier = 1                      # only the strongest
+                                              # signals: powerful trend
+                                              # either breaking out or
+                                              # dipping within the trend,
+                                              # with real buy pressure.
+                                              # Everything else: cash.
             elif tier2_open and (reserve_sol is None
                                  or reserve_sol >= 2.2) \
                     and r_short >= -0.01 and off_peak >= -0.20 \
@@ -804,13 +826,12 @@ class Bot:
             if len(orders) >= max_buys:
                 break
             if tier == 1:
-                # Fewer, bigger quality trades so winners can cover
-                # the 250 bps round-trip fee load.
-                base = 0.50
-            elif tier == 2:
-                base = 0.05
+                base = 0.30
             else:
-                base = 0.025
+                # Quota farming at the minimum size that safely
+                # clears the 0.01 SOL round-trip threshold on both
+                # legs even after fees and a moderate loss.
+                base = 0.02
             if drawdown > 0.20:
                 base *= 0.5
             if reserve_sol is not None:
@@ -821,7 +842,7 @@ class Bot:
                 cap_sol = 0.02
             size_sol = min(base, cap_sol, cash_sol * 0.25,
                            self.capital / SOL * 0.05)
-            if size_sol < 0.02:
+            if size_sol < 0.015:
                 continue
             if cash_sol - size_sol < 0.10:    # keep a fee buffer
                 continue
@@ -837,6 +858,9 @@ class Bot:
             })
             cash_sol -= size_sol
             self.buys_placed += 1
+            if quota_met:
+                self.buys_after_quota += 1
+            self.bought_coins.add(mint)
             self.last_buy_batch = self.batch_idx
             self.pending.append({"mint": mint, "side": "buy",
                                  "client_id": client_id,
