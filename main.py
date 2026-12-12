@@ -36,10 +36,35 @@ import math
 import random
 import sys
 from collections import deque
+from functools import lru_cache
 
 SOL = 1_000_000_000
 FEE_BPS_DEFAULT = 125
 FIXED_FEE_LAMPORTS = 105_000
+
+_B58_INDEX = {c: i for i, c in enumerate(
+    "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz")}
+
+
+@lru_cache(maxsize=None)
+def _valid_mint(mint):
+    """True iff mint is base58 decoding to exactly 32 bytes (a pubkey).
+
+    Guards against permissive field parsing mistaking some other
+    string (field name, symbol, id) for a mint: ordering with such a
+    value is a protocol violation, so those coins are skipped.
+    """
+    if not isinstance(mint, str) or not 32 <= len(mint) <= 44:
+        return False
+    value = 0
+    for ch in mint:
+        digit = _B58_INDEX.get(ch)
+        if digit is None:
+            return False
+        value = value * 58 + digit
+    leading_ones = len(mint) - len(mint.lstrip("1"))
+    body = (value.bit_length() + 7) // 8 if value else 0
+    return leading_ones + body == 32
 
 
 # ----------------------------------------------------------------------
@@ -580,6 +605,8 @@ class Bot:
     def _exit_orders(self, endgame):
         orders = []
         for mint in sorted(self.positions):
+            if not _valid_mint(mint):
+                continue
             pos = self.positions[mint]
             if pos.get("exiting") and \
                     self.batch_idx - pos.get("exit_batch", 0) < 6:
@@ -686,6 +713,8 @@ class Bot:
 
         candidates = []  # (tier, score, mint, reserve_sol or None)
         for mint in sorted(self.known_mints | set(self.price_hist)):
+            if not _valid_mint(mint):
+                continue
             if mint in self.positions or mint in pending_buys:
                 continue
             if self.batch_idx < self.cooldown_until.get(mint, -1):
